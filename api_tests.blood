@@ -1,0 +1,112 @@
+namespace deepgram
+
+// REST surface against the scripted `Scripted` bridge fixture: URL
+// construction, request shape, reply parsing and status mapping.
+
+test "transcribe builds the prerecorded URL and parses the transcript" {
+    let script = Script {
+        reply_text: r#"{"metadata":{"request_id":"t1","duration":1.5},"results":{"channels":[{"alternatives":[{"transcript":"hello","confidence":0.99}]}]}}"#,
+        expect_http: "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&mip_opt_out=true",
+        expect_auth: "Token synthetic",
+        expect_content_type: "audio/wav",
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let result = client.transcribe([1, 2, 3], .Wav, ListenOptions {})?
+        assert result.results.channels[0].alternatives[0].transcript == "hello"
+        assert result.metadata.request_id == "t1"
+    }
+}
+
+test "transcribe raw linear16 switches to the raw encoding parameters" {
+    let script = Script {
+        reply_text: r#"{"metadata":{"request_id":"t2"},"results":{"channels":[{"alternatives":[{"transcript":"hi"}]}]}}"#,
+        expect_http: "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&mip_opt_out=true&encoding=linear16&channels=1&sample_rate=16000",
+        expect_content_type: "application/octet-stream",
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let result = client.transcribe([0, 1, 0, 2], .Linear16, ListenOptions {})?
+        assert result.results.channels[0].alternatives[0].transcript == "hi"
+    }
+}
+
+test "speak posts escaped JSON to aura v1 and returns even pcm" {
+    let script = Script {
+        reply_b64: "AP8=",
+        expect_http: "https://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=linear16&sample_rate=24000&mip_opt_out=true&container=none",
+        expect_content_type: "application/json",
+        expect_body: r#"{"text":"say \"hi\""}"#,
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let audio = client.speak("say \"hi\"", SpeakOptions {})?
+        assert audio.pcm == [0, 255]
+        assert audio.sample_rate == 24000
+    }
+}
+
+test "flux_speak targets v2 with the flux voice" {
+    let script = Script {
+        reply_b64: "AP8=",
+        expect_http: "https://api.deepgram.com/v2/speak?model=flux-haley-en&encoding=linear16&sample_rate=24000&mip_opt_out=true&container=none",
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.AccessToken("synthetic"))?
+        let audio = client.flux_speak("one two three", FluxSpeakOptions {})?
+        assert audio.pcm == [0, 255]
+    }
+}
+
+test "reply statuses map to typed errors" {
+    let client = Client.new(.ApiKey("synthetic"))?
+    let script = Script { reply_status: 401 }
+    provide { Scripted(move script) } {
+        let refused = try { let _ = client.speak("x", SpeakOptions {})?; false } catch { Error.Authentication { .. } => true, _ => false }
+        assert refused
+    }
+    let script = Script { reply_status: 429 }
+    provide { Scripted(move script) } {
+        let limited = try { let _ = client.speak("x", SpeakOptions {})?; false } catch { Error.RateLimited { .. } => true, _ => false }
+        assert limited
+    }
+    let script = Script { reply_status: 500 }
+    provide { Scripted(move script) } {
+        let failed = try { let _ = client.speak("x", SpeakOptions {})?; false } catch { Error.Http(code) => code == 500, _ => false }
+        assert failed
+    }
+}
+
+test "client and argument validation reject bad input locally" {
+    let bad_key = try { let _ = Client.new(.ApiKey(""))?; false } catch { Error.Authentication { .. } => true, _ => false }
+    assert bad_key
+    let bad_char = try { let _ = Client.new(.ApiKey("bad\nkey"))?; false } catch { Error.Authentication { .. } => true, _ => false }
+    assert bad_char
+    let script = Script {}
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let blank = try { let _ = client.speak("   ", SpeakOptions {})?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert blank
+        let odd = try { let _ = client.transcribe([1, 2, 3], .Linear16, ListenOptions {})?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert odd
+        let wrong_voice = try { let _ = client.speak("x", SpeakOptions { model: "flux-haley-en" })?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert wrong_voice
+        let bad_rate = try { let _ = client.speak("x", SpeakOptions { sample_rate: 12345 })?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert bad_rate
+    }
+}
+
+test "malformed reply bodies fail as protocol errors" {
+    let script = Script { reply_text: "not json" }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let broken = try { let _ = client.transcribe([1, 2, 3, 4], .Wav, ListenOptions {})?; false } catch { Error.Protocol { .. } => true, _ => false }
+        assert broken
+    }
+    let script = Script { reply_b64: "AQ" }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let odd = try { let _ = client.speak("x", SpeakOptions {})?; false } catch { Error.Protocol { .. } => true, _ => false }
+        assert odd
+    }
+}

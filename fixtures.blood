@@ -1,0 +1,92 @@
+namespace deepgram
+
+// Canned transport for the sibling test files: one REST reply, a FIFO of
+// inbound frames, and expectations asserted as each op arrives. No process,
+// no network, synthetic data only.
+pub struct Script {
+    pub reply_status: u16 = 200,
+    pub reply_text: str = "",
+    pub reply_b64: str = "",
+    pub frames: Vec<Frame> = [],
+    pub expect_open: str = "",
+    pub expect_settings: str = "",
+    pub expect_http: str = "",
+    pub expect_auth: str = "",
+    pub expect_content_type: str = "",
+    pub expect_body: str = "",
+    pub expect_text: Vec<str> = [],
+}
+
+priv struct ScriptState {
+    script: Script,
+    next_id: u64,
+    frame_head: u64,
+    text_head: u64,
+}
+
+// Layer steps must stay flat (no nested calls), so state construction lives
+// in a named helper.
+priv fn scripted_host(move script: Script) -> std.sync.Mutex<ScriptState> {
+    std.sync.Mutex.new(ScriptState { script: move script, next_id: 1, frame_head: 0, text_head: 0 })
+}
+
+pub layer Scripted(move script: Script): Bridge {
+    let host: std.sync.Mutex<ScriptState> = scripted_host(move script)
+
+    fn request(move job: Job) -> Reply fails { Error } {
+        host.with { mut s =>
+            if !s.script.expect_http.is_empty() { assert job.url == s.script.expect_http }
+            if !s.script.expect_auth.is_empty() { assert job.authorization == s.script.expect_auth }
+            if !s.script.expect_content_type.is_empty() { assert job.content_type == s.script.expect_content_type }
+            if !s.script.expect_body.is_empty() { assert job.body == std.bytes.of_str(s.script.expect_body) }
+            let body = if s.script.reply_b64.is_empty() {
+                std.bytes.of_str(s.script.reply_text)
+            } else {
+                std.enc.base64_decode_vec(std.bytes.of_str(s.script.reply_b64), .Standard) catch { std.Malformed { .. } => [] }
+            }
+            Reply { status: s.script.reply_status, body, ok: true }
+        }
+    }
+
+    fn open(url: str, authorization: str, settings: str) -> u64 fails { Error } {
+        host.with { mut s =>
+            if !s.script.expect_open.is_empty() { assert url == s.script.expect_open }
+            if !s.script.expect_settings.is_empty() { assert settings.contains(s.script.expect_settings) }
+            let id = s.next_id
+            s.next_id += 1
+            id
+        }
+    }
+
+    fn text(id: u64, move data: str) fails { Error } {
+        host.with { mut s =>
+            if s.text_head < s.script.expect_text.len() {
+                let want = s.script.expect_text.get(s.text_head) catch { NotFound { .. } => "" }
+                s.text_head += 1
+                assert data == want
+            }
+        }
+    }
+
+    fn bytes(id: u64, data: [u8]) fails { Error } {}
+
+    fn interrupt(id: u64, offset_ms: Option<u64>) fails { Error } {}
+
+    fn clear(id: u64) fails { Error } {}
+
+    fn close(id: u64) fails { Error } {}
+
+    fn abort(id: u64) fails { Error } {}
+
+    fn next(id: u64) -> Frame fails { Error } {
+        host.with { mut s =>
+            if s.frame_head >= s.script.frames.len() {
+                Frame.Closed
+            } else {
+                let frame = s.script.frames.replace(s.frame_head, Frame.Closed) catch { _ => Frame.Closed }
+                s.frame_head += 1
+                frame
+            }
+        }
+    }
+}

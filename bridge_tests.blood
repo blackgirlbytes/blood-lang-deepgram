@@ -1,0 +1,158 @@
+namespace deepgram
+
+// Core bridge behavior against the real Node layer and the canned
+// test/fake-bridge.mjs (no network, synthetic data only).
+
+test "sends proceed while a read is pending on the same stream" {
+    provide { std.sys.SystemProcess, Node("test/fake-bridge.mjs"), std.tasks.PoolTasks } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux(FluxOptions {})?
+        let (tx, rx) = Stream.split(move s)
+        // This read blocks until the third audio chunk arrives; the sends
+        // below it must not be stalled by the pending read.
+        scope {
+            let reading = fork {
+                with_timeout(std.time.millis(20000)) {
+                    let .Some(.Connected) = rx.next()? else { fail Error.Protocol }
+                    let .Some(.Turn(info)) = rx.next()? else { fail Error.Protocol }
+                    assert info.event == .EndOfTurn
+                    assert info.transcript == "sample"
+                    true
+                } catch { _ => false }
+            }
+            let s1 = try { tx.audio([0, 0])?; true } catch { _ => false }
+            let s2 = try { tx.audio([0, 0])?; true } catch { _ => false }
+            let s3 = try { tx.audio([0, 0])?; true } catch { _ => false }
+            let joined = std.tasks.Task.join(move reading)
+            assert joined.is_ok()
+            assert s1 && s2 && s3
+        }
+    }
+}
+
+test "two streams multiplex over one bridge" {
+    provide { std.sys.SystemProcess, Node("test/fake-bridge.mjs"), std.tasks.PoolTasks } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let hearing = client.flux(FluxOptions {})?
+        let (mic_tx, mic_rx) = Stream.split(move hearing)
+        let speaking = client.flux_speak_stream(FluxSpeakOptions {})?
+        let (say_tx, say_rx) = Stream.split(move speaking)
+        assert mic_rx.next()? is .Some(.Connected)
+        say_tx.control(.Speak("one two"))?
+        let .Some(.SpeechStarted(id)) = say_rx.next()? else { fail Error.Protocol }
+        assert id == "dg_sp_deadbeef01"
+        mic_tx.audio([0, 0])?
+        mic_tx.audio([0, 0])?
+        mic_tx.audio([0, 0])?
+        let .Some(.Turn(info)) = mic_rx.next()? else { fail Error.Protocol }
+        assert info.transcript == "sample"
+        let .Some(.Audio(pcm)) = say_rx.next()? else { fail Error.Protocol }
+        assert pcm == [1, 2, 3, 4]
+        say_tx.abort()?
+        assert say_rx.next()? is .None
+        mic_tx.close()?
+        assert mic_rx.next()? is .None
+    }
+}
+
+test "aborting mid-speech tears the stream down promptly" {
+    provide { std.sys.SystemProcess, Node("test/fake-bridge.mjs"), std.tasks.PoolTasks } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux_speak_stream(FluxSpeakOptions {})?
+        let (tx, rx) = Stream.split(move s)
+        tx.control(.Speak("one two"))?
+        let .Some(.SpeechStarted(_)) = rx.next()? else { fail Error.Protocol }
+        let torn_down = with_timeout(std.time.millis(5000)) {
+            tx.abort()?
+            rx.next()? is .None
+        } catch { _ => false }
+        assert torn_down
+        tx.abort()?
+        tx.close()?
+    }
+}
+
+test "interrupt drops in-flight audio and enforces advancing offsets" {
+    provide { std.sys.SystemProcess, Node("test/fake-bridge.mjs"), std.tasks.PoolTasks } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux_speak_stream(FluxSpeakOptions {})?
+        let (tx, rx) = Stream.split(move s)
+        tx.control(.Speak("one two three"))?
+        let .Some(.SpeechStarted(_)) = rx.next()? else { fail Error.Protocol }
+        tx.control(.Interrupt(.Some(1000)))?
+        // The stale audio frame the fake emits before the report is dropped.
+        let .Some(.SpeechInterrupted(report)) = rx.next()? else { fail Error.Protocol }
+        assert report.audio_played_ms == 1000
+        let .Some(spoken) = report.text_spoken else { fail Error.Protocol }
+        assert spoken == "one two"
+        let .Some(remaining) = report.text_remaining else { fail Error.Protocol }
+        assert remaining == "three"
+        let stale = try { let _ = tx.control(.Interrupt(.Some(1000)))?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert stale
+        let backwards = try { let _ = tx.control(.Interrupt(.Some(500)))?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert backwards
+        tx.abort()?
+    }
+}
+
+test "clear discards audio until cleared arrives" {
+    provide { std.sys.SystemProcess, Node("test/fake-bridge.mjs"), std.tasks.PoolTasks } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.speak_stream(SpeakOptions {})?
+        let (tx, rx) = Stream.split(move s)
+        tx.control(.Speak("hi"))?
+        let .Some(.Audio(pcm)) = rx.next()? else { fail Error.Protocol }
+        assert pcm == [9, 9]
+        tx.control(.Clear)?
+        // The fake emits a stale bytes frame before Cleared; it must be dropped.
+        let .Some(.Cleared) = rx.next()? else { fail Error.Protocol }
+        tx.control(.Flush)?
+        let .Some(.Flushed) = rx.next()? else { fail Error.Protocol }
+        tx.close()?
+        assert rx.next()? is .None
+    }
+}
+
+test "agent settings are forwarded after welcome, media follows applied" {
+    provide { std.sys.SystemProcess, Node("test/fake-bridge.mjs"), std.tasks.PoolTasks } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.agent(AgentOptions { prompt: "You are a synthetic helper." })?
+        let (tx, rx) = Stream.split(move s)
+        assert rx.next()? is .Some(.Welcome)
+        assert rx.next()? is .Some(.SettingsApplied)
+        assert rx.next()? is .Some(.UserStartedSpeaking)
+        let .Some(.Audio(pcm)) = rx.next()? else { fail Error.Protocol }
+        assert pcm == [0, 1, 0, 1]
+        assert rx.next()? is .Some(.AgentStartedSpeaking)
+        let .Some(.Conversation(msg)) = rx.next()? else { fail Error.Protocol }
+        assert msg.role == "assistant"
+        assert msg.content == "A synthetic greeting."
+        assert rx.next()? is .Some(.AgentAudioDone)
+        tx.close()?
+        assert rx.next()? is .None
+    }
+}
+
+test "http requests round-trip through the bridge process" {
+    provide { std.sys.SystemProcess, Node("test/fake-bridge.mjs"), std.tasks.PoolTasks } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let result = client.transcribe([1, 2, 3, 4], .Wav, ListenOptions {})?
+        assert result.results.channels[0].alternatives[0].transcript == "hello"
+        let audio = client.speak("one two", SpeakOptions {})?
+        assert audio.pcm == [1, 2, 3, 4]
+        let job = Job {
+            method: "POST",
+            url: "https://api.deepgram.com/v1/listen?status=401",
+            authorization: "Token synthetic",
+            content_type: "audio/wav",
+            body: [1, 2, 3],
+            timeout_ms: 60000,
+        }
+        let reply = Bridge.request(move job)?
+        assert reply.status == 401
+        // The Blood-side host allowlist refuses other hosts before the
+        // bridge is ever asked.
+        let bad = try { let _ = Bridge.open("wss://evil.example.com/v1/listen", "Token synthetic", "")?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert bad
+    }
+}

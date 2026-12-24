@@ -1,0 +1,17 @@
+{
+  "name": "deepgram-blood-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "mkdir -p build && \"${BLOOD:-blood}\" build deepgram.main -o build/deepgram",
+    "test": "\"${BLOOD:-blood}\" test && npm run build && node --test test/*.test.mjs",
+    "smoke": "node examples/live.mjs"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
+  }
+}

@@ -1,0 +1,6 @@
+namespace deepgram
+
+// Package entry point: delegates to the live smoke test example.
+pub fn main() -> u8 needs { std.sys.Host } {
+    deepgram.examples.live.main()
+}

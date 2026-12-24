@@ -1,0 +1,156 @@
+namespace deepgram
+
+@derive(Eq, Show)
+pub enum Error {
+    Authentication,
+    Invalid,
+    Protocol,
+    Transport,
+    Timeout,
+    Closed,
+    State,
+    RateLimited,
+    Http(u16),
+    Provider(str),
+}
+
+pub enum Auth { ApiKey(str), AccessToken(str) }
+pub struct Client { priv header: str }
+
+pub fn Client.new(auth: Auth) -> Client fails { Error } {
+    let (scheme, key) = match auth {
+        .ApiKey(value) => ("Token", value.clone()),
+        .AccessToken(value) => ("Bearer", value.clone()),
+    }
+    if key.is_empty() || key.len() > 8192 { fail .Authentication }
+    for c in key.chars() {
+        if c < 33 || c > 126 { fail .Authentication }
+    }
+    Client { header: "$scheme $key" }
+}
+
+// Every REST call goes through the Bridge service; the bridge performs the
+// actual HTTPS request with certificate verification on.
+priv const REST_BASE: str = "https://api.deepgram.com"
+
+priv fn request(client: Client, method: str, path: str, content_type: str, move body: Vec<u8>, timeout_ms: u64) -> Vec<u8> needs { Bridge } fails { Error } {
+    let job = Job {
+        method: method.clone(),
+        url: "$REST_BASE$path",
+        authorization: client.header.clone(),
+        content_type: content_type.clone(),
+        body,
+        timeout_ms,
+    }
+    let reply = Bridge.request(move job)?
+    if !reply.ok { fail .Transport }
+    if reply.status == 401 || reply.status == 403 { fail .Authentication }
+    if reply.status == 429 { fail .RateLimited }
+    if reply.status < 200 || reply.status > 299 { fail .Http(reply.status) }
+    reply.body
+}
+
+priv fn validate_model(model: str) fails { Error } {
+    if model.is_empty() || model.len() > 128 { fail .Invalid }
+    for c in model.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95) {
+            fail .Invalid
+        }
+    }
+}
+
+priv fn parse<T: std.Json>(data: str) -> T fails { Error } {
+    std.json.decode<T>(data) catch { std.json.Bad { .. } => fail .Protocol }
+}
+
+@derive(std.Json)
+pub struct ListenOptions {
+    model: str = "nova-3",
+    smart_format: bool = true,
+    interim_results: bool = true,
+    sample_rate: u32 = 16000,
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum Format { Wav, Mp3, Flac, Linear16 }
+
+@derive(std.Json)
+pub struct Alternative { transcript: str, confidence: Option<f64> }
+
+@derive(std.Json)
+pub struct Channel { alternatives: Vec<Alternative> }
+
+@derive(std.Json)
+pub struct Results { channels: Vec<Channel> }
+
+@derive(std.Json)
+pub struct Metadata { request_id: str, duration: Option<f64> }
+
+@derive(std.Json)
+pub struct Transcript { metadata: Metadata, results: Results }
+
+priv fn listen_path(opts: ListenOptions, raw: bool) -> str fails { Error } {
+    validate_model(opts.model)?
+    let path = "/v1/listen?model=${opts.model}&smart_format=${opts.smart_format}&mip_opt_out=true"
+    if raw {
+        if opts.sample_rate < 8000 || opts.sample_rate > 96000 { fail .Invalid }
+        path.push("&encoding=linear16&channels=1&sample_rate=${opts.sample_rate}")
+    }
+    path
+}
+
+pub fn Client.transcribe(client: Client, audio: [u8], format: Format, opts: ListenOptions) -> Transcript needs { Bridge } fails { Error } {
+    if audio.is_empty() || audio.len() > 16777216 || (format is .Linear16 && audio.len() % 2 != 0) { fail .Invalid }
+    let mime = match format {
+        .Wav => "audio/wav",
+        .Mp3 => "audio/mpeg",
+        .Flac => "audio/flac",
+        .Linear16 => "application/octet-stream",
+    }
+    let body = request(client, "POST", listen_path(opts, format is .Linear16)?, mime, move audio.to_vec(), 60000)?
+    let text = std.text.from_utf8(body) catch { std.Malformed { .. } => fail .Protocol }
+    parse<Transcript>(text)?
+}
+
+@derive(std.Json)
+pub struct SpeakOptions {
+    model: str = "aura-2-thalia-en",
+    sample_rate: u32 = 24000,
+}
+
+@derive(std.Json)
+pub struct FluxSpeakOptions {
+    model: str = "flux-haley-en",
+    sample_rate: u32 = 24000,
+}
+
+priv fn speak_path(model: str, rate: u32, flux: bool, streaming: bool) -> str fails { Error } {
+    validate_model(model)?
+    if !model.starts_with(if flux { "flux-" } else { "aura-" }) { fail .Invalid }
+    if rate != 8000 && rate != 16000 && rate != 24000 && rate != 32000 && rate != 48000 && !(flux && rate == 44100) { fail .Invalid }
+    let version = if flux { "v2" } else { "v1" }
+    let path = "/$version/speak?model=$model&encoding=linear16&sample_rate=$rate&mip_opt_out=true"
+    if !streaming { path.push("&container=none") }
+    path
+}
+
+@derive(std.Json)
+priv struct Text { text: str }
+
+pub struct Audio { pcm: Vec<u8>, sample_rate: u32 }
+
+pub fn Client.speak(client: Client, text: str, opts: SpeakOptions) -> Audio needs { Bridge } fails { Error } {
+    synthesize(client, text, opts.model, opts.sample_rate, false)?
+}
+
+pub fn Client.flux_speak(client: Client, text: str, opts: FluxSpeakOptions) -> Audio needs { Bridge } fails { Error } {
+    synthesize(client, text, opts.model, opts.sample_rate, true)?
+}
+
+priv fn synthesize(client: Client, text: str, model: str, rate: u32, flux: bool) -> Audio needs { Bridge } fails { Error } {
+    if text.trim().is_empty() { fail .Invalid }
+    let payload = std.json.encode(Text { text: text.clone() })
+    let pcm = request(client, "POST", speak_path(model, rate, flux, false)?, "application/json", move std.bytes.of_str(payload), 60000)?
+    if pcm.is_empty() || pcm.len() % 2 != 0 { fail .Protocol }
+    Audio { pcm, sample_rate: rate }
+}

@@ -1,0 +1,212 @@
+namespace deepgram
+
+// Streaming surface against the scripted `Scripted` bridge fixture: connect
+// URLs, per-mode control gating, close sequencing and event decoding.
+
+test "listen opens v1 with the interim_results flag" {
+    let script = Script {
+        expect_open: "wss://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&mip_opt_out=true&encoding=linear16&channels=1&sample_rate=16000&interim_results=true",
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.listen(ListenOptions {})?
+        let _ = Stream.split(move s)
+    }
+}
+
+test "flux opens v2 with eager turn detection and no channels param" {
+    let script = Script {
+        expect_open: "wss://api.deepgram.com/v2/listen?model=flux-general-en&encoding=linear16&sample_rate=16000&eot_threshold=0.7&eot_timeout_ms=1500&mip_opt_out=true&eager_eot_threshold=0.5",
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux(FluxOptions {})?
+        let _ = Stream.split(move s)
+        let refused = try { let _ = client.flux(FluxOptions { sample_rate: 12345 })?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert refused
+    }
+}
+
+test "speak streams open their websocket endpoints" {
+    let script = Script {
+        expect_open: "wss://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=linear16&sample_rate=24000&mip_opt_out=true",
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.speak_stream(SpeakOptions {})?
+        let _ = Stream.split(move s)
+    }
+    let script = Script {
+        expect_open: "wss://api.deepgram.com/v2/speak?model=flux-haley-en&encoding=linear16&sample_rate=24000&mip_opt_out=true",
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux_speak_stream(FluxSpeakOptions {})?
+        let _ = Stream.split(move s)
+    }
+}
+
+test "agent settings are built from the options" {
+    let script = Script {
+        expect_open: "wss://agent.deepgram.com/v1/agent/converse",
+        expect_settings: r#""type":"Settings""#,
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.agent(AgentOptions { prompt: "You are a synthetic helper." })?
+        let _ = Stream.split(move s)
+        let blank = try { let _ = client.agent(AgentOptions { prompt: "  " })?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert blank
+    }
+}
+
+test "audio requires an even, in-mode payload" {
+    let script = Script {}
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let speaking = client.speak_stream(SpeakOptions {})?
+        let (tx, _) = Stream.split(move speaking)
+        let wrong_mode = try { let _ = tx.audio([0, 0])?; false } catch { Error.State { .. } => true, _ => false }
+        assert wrong_mode
+        let listening = client.listen(ListenOptions {})?
+        let (mic, _) = Stream.split(move listening)
+        mic.audio([0, 0])?
+        let odd = try { let _ = mic.audio([1])?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert odd
+    }
+}
+
+test "control commands are gated per mode" {
+    let script = Script {
+        expect_text: [
+            r#"{"type":"ForceEndTurn"}"#,
+            r#"{"type":"CloseStream"}"#,
+        ],
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux(FluxOptions {})?
+        let (tx, _) = Stream.split(move s)
+        let no_keepalive = try { let _ = tx.control(.KeepAlive)?; false } catch { Error.State { .. } => true, _ => false }
+        assert no_keepalive
+        tx.control(.ForceEndTurn)?
+        tx.close()?
+    }
+    let script = Script {
+        expect_text: [
+            r#"{"type":"Speak","text":"one two"}"#,
+            r#"{"type":"Flush"}"#,
+            r#"{"type":"Close"}"#,
+        ],
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux_speak_stream(FluxSpeakOptions {})?
+        let (tx, _) = Stream.split(move s)
+        tx.control(.Speak("one two"))?
+        let empty = try { let _ = tx.control(.Speak(""))?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert empty
+        tx.control(.Flush)?
+        let bad_speed = try { let _ = tx.control(.ConfigureSpeed(2.0))?; false } catch { Error.Invalid { .. } => true, _ => false }
+        assert bad_speed
+        tx.close()?
+    }
+    let script = Script {
+        expect_text: [
+            r#"{"type":"InjectUserMessage","content":"note"}"#,
+            r#"{"type":"KeepAlive"}"#,
+        ],
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.agent(AgentOptions { prompt: "p" })?
+        let (tx, _) = Stream.split(move s)
+        tx.control(.InjectUser("note"))?
+        tx.control(.KeepAlive)?
+    }
+}
+
+test "events decode per mode, and unknown frames surface as notices" {
+    let script = Script {
+        frames: [
+            Frame.Text(r#"{"type":"Results","channel":{"alternatives":[{"transcript":"hey","confidence":0.9}]},"is_final":true}"#),
+            Frame.Text(r#"{"type":"TurnInfo","event":"EagerEndOfTurn","turn_index":0,"transcript":"sample","end_of_turn_confidence":0.6}"#),
+            Frame.Closed,
+        ],
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux(FluxOptions {})?
+        let (_, rx) = Stream.split(move s)
+        let .Some(.Notice(kind)) = rx.next()? else { fail Error.Protocol }
+        assert kind == "Results"
+        let .Some(.Turn(info)) = rx.next()? else { fail Error.Protocol }
+        assert info.event == .EagerEndOfTurn
+        assert info.transcript == "sample"
+        assert rx.next()? is .None
+    }
+    let script = Script {
+        frames: [
+            Frame.Text(r#"{"type":"SpeechStarted","speech_id":"dg_sp_1"}"#),
+            Frame.Bytes([1, 2]),
+            Frame.Text(r#"{"type":"SpeechMetadata","speech_id":"dg_sp_1","audio_duration_ms":1200,"input_character_count":13,"billable_character_count":13}"#),
+            Frame.Text(r#"{"type":"Flushed"}"#),
+            Frame.Text(r#"{"type":"Warning","code":"NO_AUDIO_GENERATED"}"#),
+            Frame.Closed,
+        ],
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux_speak_stream(FluxSpeakOptions {})?
+        let (_, rx) = Stream.split(move s)
+        let .Some(.SpeechStarted(id)) = rx.next()? else { fail Error.Protocol }
+        assert id == "dg_sp_1"
+        let .Some(.Audio(pcm)) = rx.next()? else { fail Error.Protocol }
+        assert pcm == [1, 2]
+        let .Some(.SpeechMetadata(meta)) = rx.next()? else { fail Error.Protocol }
+        assert meta.audio_duration_ms == 1200
+        let .Some(.Flushed) = rx.next()? else { fail Error.Protocol }
+        let .Some(.Warning(code)) = rx.next()? else { fail Error.Protocol }
+        assert code == "NO_AUDIO_GENERATED"
+        assert rx.next()? is .None
+    }
+}
+
+test "agent events decode and provider error frames fail typed" {
+    let script = Script {
+        frames: [
+            Frame.Text(r#"{"type":"Welcome","request_id":"f"}"#),
+            Frame.Text(r#"{"type":"SettingsApplied"}"#),
+            Frame.Text(r#"{"type":"UserStartedSpeaking"}"#),
+            Frame.Bytes([0, 1]),
+            Frame.Text(r#"{"type":"ConversationText","role":"assistant","content":"A synthetic greeting."}"#),
+            Frame.Text(r#"{"type":"AgentAudioDone"}"#),
+            Frame.Closed,
+        ],
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.agent(AgentOptions { prompt: "p" })?
+        let (_, rx) = Stream.split(move s)
+        assert rx.next()? is .Some(.Welcome)
+        assert rx.next()? is .Some(.SettingsApplied)
+        assert rx.next()? is .Some(.UserStartedSpeaking)
+        let .Some(.Audio(pcm)) = rx.next()? else { fail Error.Protocol }
+        assert pcm == [0, 1]
+        let .Some(.Conversation(msg)) = rx.next()? else { fail Error.Protocol }
+        assert msg.role == "assistant"
+        assert msg.content == "A synthetic greeting."
+        assert rx.next()? is .Some(.AgentAudioDone)
+        assert rx.next()? is .None
+    }
+    let script = Script {
+        frames: [Frame.Text(r#"{"type":"Error","code":"AUDIO_ERROR"}"#)],
+    }
+    provide { Scripted(move script) } {
+        let client = Client.new(.ApiKey("synthetic"))?
+        let s = client.flux(FluxOptions {})?
+        let (_, rx) = Stream.split(move s)
+        let refused = try { let _ = rx.next()?; false } catch { Error.Provider(code) => code == "AUDIO_ERROR", _ => false }
+        assert refused
+    }
+}

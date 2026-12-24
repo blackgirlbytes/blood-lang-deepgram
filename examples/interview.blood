@@ -1,0 +1,44 @@
+namespace deepgram.examples.interview
+
+// Full-duplex streaming transcription: feeds synthetic audio chunks in one
+// task while turn events are read concurrently, then prints each committed
+// turn. Demonstrates deepgram.Stream.split and the deepgram.Sender/deepgram.Receiver halves.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        provide { std.sys.SystemProcess, deepgram.Node(deepgram.Node.from_env()?), std.tasks.PoolTasks } {
+            let client = deepgram.Client.new(.ApiKey(std.sys.Env.var("DEEPGRAM_API_KEY") ?? ""))?
+            let stream = client.flux(deepgram.FluxOptions {})?
+            let (tx, rx) = deepgram.Stream.split(move stream)
+            scope {
+                let feeding = fork {
+                    // 100 ms of silence per chunk, until the reading side closes.
+                    loop {
+                        if std.tasks.scope_cancelled() { break }
+                        tx.audio(silence(160)) catch { deepgram.Error.Closed { .. } => break, _ => break }
+                        std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled { .. } => break }
+                    }
+                }
+                defer std.tasks.Task.join(move feeding)
+                let turns: u64 = 0
+                loop {
+                    let .Some(event) = rx.next() catch { _ => break } else { break }
+                    if event is deepgram.Event.Turn(info) && info.event == .EndOfTurn {
+                        std.sys.Stdio.write_out("turn: ${info.transcript}\n")?
+                        turns += 1
+                        if turns >= 1 { break }
+                    }
+                }
+                tx.close() catch { _ => () }
+            }
+            tx.close() catch { _ => () }
+        }
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("interview: failed"); 1 } }
+}
+
+// `samples` zero s16le samples as raw bytes.
+fn silence(samples: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..samples * 2 { out.push(0) }
+    out
+}

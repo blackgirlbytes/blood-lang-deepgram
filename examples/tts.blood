@@ -1,0 +1,19 @@
+namespace deepgram.examples.tts
+
+// Text to speech: says one line, writes raw mono s16le PCM.
+// Usage: blood run deepgram.examples.tts -- 'say this' out.pcm
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: tts <text> <out.pcm>")
+            return 1
+        }
+        provide { std.sys.SystemProcess, deepgram.Node(deepgram.Node.from_env()?), std.tasks.PoolTasks } {
+            let client = deepgram.Client.new(.ApiKey(std.sys.Env.var("DEEPGRAM_API_KEY") ?? ""))?
+            let audio = client.flux_speak(args[1], deepgram.FluxSpeakOptions {})?
+            std.sys.Fs.write(args[2], audio.pcm)?
+        }
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("tts: failed"); 1 } }
+}

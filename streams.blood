@@ -1,0 +1,320 @@
+namespace deepgram
+
+// ---- streaming STT options ----
+
+@derive(std.Json)
+pub struct FluxOptions {
+    model: str = "flux-general-en",
+    sample_rate: u32 = 16000,
+    eager_eot_threshold: Option<f64> = .Some(0.5),
+    eot_threshold: f64 = 0.7,
+    eot_timeout_ms: u32 = 1500,
+}
+
+priv fn flux_path(opts: FluxOptions) -> str fails { Error } {
+    let rate = opts.sample_rate
+    if opts.model != "flux-general-en" && opts.model != "flux-general-multi" { fail .Invalid }
+    if rate != 8000 && rate != 16000 && rate != 24000 && rate != 44100 && rate != 48000 { fail .Invalid }
+    if !(opts.eot_threshold >= 0.5 && opts.eot_threshold <= 1.0) || opts.eot_timeout_ms < 500 || opts.eot_timeout_ms > 60000 { fail .Invalid }
+    let path = "/v2/listen?model=${opts.model}&encoding=linear16&sample_rate=$rate&eot_threshold=${opts.eot_threshold}&eot_timeout_ms=${opts.eot_timeout_ms}&mip_opt_out=true"
+    if opts.eager_eot_threshold is .Some(eager) {
+        if !(eager >= 0.3 && eager <= 0.9 && eager <= opts.eot_threshold) { fail .Invalid }
+        path.push("&eager_eot_threshold=$eager")
+    }
+    path
+}
+
+// ---- voice agent options ----
+
+@derive(std.Json)
+pub struct AgentOptions {
+    prompt: str,
+    greeting: str = "Hello!",
+    listen_model: str = "nova-3",
+    think_model: str = "gpt-4o-mini",
+    speak_model: str = "aura-2-thalia-en",
+}
+
+@derive(std.Json)
+priv struct Provider {
+    @std.Json(rename: "type") kind: str,
+    model: str,
+}
+
+@derive(std.Json)
+priv struct Engine { provider: Provider }
+
+@derive(std.Json)
+priv struct Think { provider: Provider, prompt: str }
+
+@derive(std.Json)
+priv struct Agent { language: str, greeting: str, listen: Engine, think: Think, speak: Engine }
+
+@derive(std.Json)
+priv struct Input { encoding: str = "linear16", sample_rate: u32 = 16000 }
+
+@derive(std.Json)
+priv struct Output { encoding: str = "linear16", sample_rate: u32 = 24000, container: str = "none" }
+
+@derive(std.Json)
+priv struct Media { input: Input, output: Output }
+
+@derive(std.Json)
+priv struct Settings {
+    @std.Json(rename: "type") kind: str = "Settings",
+    mip_opt_out: bool = true,
+    audio: Media,
+    agent: Agent,
+}
+
+priv fn settings(opts: AgentOptions) -> str fails { Error } {
+    if opts.prompt.trim().is_empty() { fail .Invalid }
+    validate_model(opts.listen_model)?
+    validate_model(opts.think_model)?
+    validate_model(opts.speak_model)?
+    std.json.encode(Settings {
+        audio: Media { input: Input {}, output: Output {} },
+        agent: Agent {
+            language: "en",
+            greeting: opts.greeting.clone(),
+            listen: Engine { provider: Provider { kind: "deepgram", model: opts.listen_model.clone() } },
+            think: Think { provider: Provider { kind: "open_ai", model: opts.think_model.clone() }, prompt: opts.prompt.clone() },
+            speak: Engine { provider: Provider { kind: "deepgram", model: opts.speak_model.clone() } },
+        },
+    })
+}
+
+// ---- streams ----
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Listen, Flux, Speak, FluxSpeak, Agent }
+
+priv const WS_BASE: str = "wss://api.deepgram.com"
+
+// A freshly opened connection, before it is split into its two halves.
+@derive(Copy)
+pub struct Stream {
+    priv id: u64,
+    priv mode: Mode,
+}
+
+pub fn Stream.split(move s: Stream) -> (Sender, Receiver) {
+    (Sender { id: s.id, mode: s.mode }, Receiver { id: s.id, mode: s.mode })
+}
+
+// Write half: audio, control messages and teardown. Copy, so the task that
+// feeds audio can hold one while another holds the receiver.
+@derive(Copy)
+pub struct Sender { priv id: u64, priv mode: Mode }
+
+// Read half: typed events as they arrive.
+@derive(Copy)
+pub struct Receiver { priv id: u64, priv mode: Mode }
+
+priv fn connect(client: Client, mode: Mode, url: str, settings_text: str) -> Stream needs { Bridge } fails { Error } {
+    let id = Bridge.open(url, client.header, settings_text)?
+    Stream { id, mode }
+}
+
+pub fn Client.listen(client: Client, opts: ListenOptions) -> Stream needs { Bridge } fails { Error } {
+    let path = listen_path(opts, true)?
+    path.push("&interim_results=${opts.interim_results}")
+    connect(client, .Listen, "$WS_BASE$path", "")?
+}
+
+pub fn Client.flux(client: Client, opts: FluxOptions) -> Stream needs { Bridge } fails { Error } {
+    connect(client, .Flux, "$WS_BASE${flux_path(opts)?}", "")?
+}
+
+pub fn Client.speak_stream(client: Client, opts: SpeakOptions) -> Stream needs { Bridge } fails { Error } {
+    connect(client, .Speak, "$WS_BASE${speak_path(opts.model, opts.sample_rate, false, true)?}", "")?
+}
+
+pub fn Client.flux_speak_stream(client: Client, opts: FluxSpeakOptions) -> Stream needs { Bridge } fails { Error } {
+    connect(client, .FluxSpeak, "$WS_BASE${speak_path(opts.model, opts.sample_rate, true, true)?}", "")?
+}
+
+pub fn Client.agent(client: Client, opts: AgentOptions) -> Stream needs { Bridge } fails { Error } {
+    connect(client, .Agent, "wss://agent.deepgram.com/v1/agent/converse", settings(opts)?)?
+}
+
+// Mono s16le PCM in, straight to the socket.
+pub fn Sender.audio(tx: Sender, pcm: [u8]) needs { Bridge } fails { Error } {
+    if !(tx.mode is .Listen | .Flux | .Agent) { fail .State }
+    if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 1048576 { fail .Invalid }
+    Bridge.bytes(tx.id, pcm)?
+}
+
+pub enum Control {
+    KeepAlive,
+    Finalize,
+    ForceEndTurn,
+    Speak(str),
+    Flush,
+    Clear,
+    Interrupt(Option<u64>),
+    ConfigureSpeed(f64),
+    InjectUser(str),
+    InjectAgent(str),
+}
+
+@derive(std.Json)
+priv struct ControlFrame { @std.Json(rename: "type") kind: str }
+
+@derive(std.Json)
+priv struct SpeakFrame { @std.Json(rename: "type") kind: str = "Speak", text: str }
+
+@derive(std.Json)
+priv struct InjectUserFrame { @std.Json(rename: "type") kind: str = "InjectUserMessage", content: str }
+
+@derive(std.Json)
+priv struct InjectAgentFrame { @std.Json(rename: "type") kind: str = "InjectAgentMessage", message: str }
+
+@derive(std.Json)
+priv struct ConfigureFrame { @std.Json(rename: "type") kind: str = "Configure", speed: f64 }
+
+pub fn Sender.control(tx: Sender, move control: Control) needs { Bridge } fails { Error } {
+    match control {
+        .KeepAlive if tx.mode is .Listen | .Agent => Bridge.text(tx.id, std.json.encode(ControlFrame { kind: "KeepAlive" }))?,
+        .Finalize if tx.mode is .Listen => Bridge.text(tx.id, std.json.encode(ControlFrame { kind: "Finalize" }))?,
+        .ForceEndTurn if tx.mode is .Flux => Bridge.text(tx.id, std.json.encode(ControlFrame { kind: "ForceEndTurn" }))?,
+        .Speak(text) if tx.mode is .Speak | .FluxSpeak => {
+            if text.is_empty() { fail .Invalid }
+            Bridge.text(tx.id, std.json.encode(SpeakFrame { text: move text }))?
+        },
+        .Flush if tx.mode is .Speak | .FluxSpeak => Bridge.text(tx.id, std.json.encode(ControlFrame { kind: "Flush" }))?,
+        .Clear if tx.mode is .Speak => Bridge.clear(tx.id)?,
+        .Interrupt(offset) if tx.mode is .FluxSpeak => Bridge.interrupt(tx.id, offset)?,
+        .ConfigureSpeed(speed) if tx.mode is .FluxSpeak => {
+            if !(speed >= 0.5 && speed <= 1.5) { fail .Invalid }
+            Bridge.text(tx.id, std.json.encode(ConfigureFrame { speed }))?
+        },
+        .InjectUser(text) if tx.mode is .Agent => {
+            if text.trim().is_empty() { fail .Invalid }
+            Bridge.text(tx.id, std.json.encode(InjectUserFrame { content: move text }))?
+        },
+        .InjectAgent(text) if tx.mode is .Agent => {
+            if text.trim().is_empty() { fail .Invalid }
+            Bridge.text(tx.id, std.json.encode(InjectAgentFrame { message: move text }))?
+        },
+        _ => fail .State,
+    }
+}
+
+// Protocol-level close (CloseStream/Close), then a clean socket close. The
+// receiver drains everything still queued and then reports `.None`. Tolerates
+// a stream already torn down by `abort`.
+pub fn Sender.close(tx: Sender) needs { Bridge } fails { Error } {
+    match tx.mode {
+        .Listen | .Flux => Bridge.text(tx.id, std.json.encode(ControlFrame { kind: "CloseStream" })) catch { Error.Closed { .. } => (), _ => ? },
+        .Speak | .FluxSpeak => Bridge.text(tx.id, std.json.encode(ControlFrame { kind: "Close" })) catch { Error.Closed { .. } => (), _ => ? },
+        .Agent => (),
+    }
+    Bridge.close(tx.id)?
+}
+
+// Immediate teardown. Idempotent, safe from any task, and the right call on
+// cancellation paths. Drops anything still queued.
+pub fn Sender.abort(tx: Sender) needs { Bridge } fails { Error } {
+    Bridge.abort(tx.id)?
+}
+
+// ---- events ----
+
+@derive(std.Json)
+pub struct Recognition { channel: Channel, is_final: bool, speech_final: bool = false }
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum TurnEvent { StartOfTurn, Update, EagerEndOfTurn, TurnResumed, EndOfTurn }
+
+@derive(std.Json)
+pub struct TurnInfo {
+    event: TurnEvent,
+    turn_index: u64,
+    sequence_id: Option<u64>,
+    transcript: str,
+    end_of_turn_confidence: Option<f64>,
+}
+
+@derive(std.Json)
+pub struct Conversation { role: str, content: str }
+
+@derive(std.Json)
+pub struct SpeechMetadata {
+    speech_id: str,
+    audio_duration_ms: u64,
+    input_character_count: Option<u64>,
+    billable_character_count: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct SpeechInterrupted {
+    audio_played_ms: u64,
+    text_spoken: Option<str>,
+    text_remaining: Option<str>,
+    metadata: SpeechMetadata,
+}
+
+pub enum Event {
+    Connected,
+    Recognition(Recognition),
+    Turn(TurnInfo),
+    Audio(Vec<u8>),
+    Flushed,
+    Cleared,
+    SpeechStarted(str),
+    SpeechMetadata(SpeechMetadata),
+    SpeechInterrupted(SpeechInterrupted),
+    Warning(str),
+    Welcome,
+    SettingsApplied,
+    Conversation(Conversation),
+    UserStartedSpeaking,
+    AgentStartedSpeaking,
+    AgentAudioDone,
+    Notice(str),
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(rename: "type") kind: str,
+    code: str = "",
+    speech_id: str = "",
+}
+
+priv fn decode_event(mode: Mode, data: str) -> Event fails { Error } {
+    let envelope = parse<Envelope>(data)?
+    if envelope.kind == "Error" { fail .Provider(envelope.code.clone()) }
+    match envelope.kind {
+        "Results" if mode is .Listen => .Recognition(parse<Recognition>(data)?),
+        "Connected" if mode is .Flux | .FluxSpeak => .Connected,
+        "TurnInfo" if mode is .Flux => .Turn(parse<TurnInfo>(data)?),
+        "Flushed" if mode is .Speak | .FluxSpeak => .Flushed,
+        "Cleared" if mode is .Speak => .Cleared,
+        "SpeechStarted" if mode is .FluxSpeak => .SpeechStarted(envelope.speech_id.clone()),
+        "SpeechMetadata" if mode is .FluxSpeak => .SpeechMetadata(parse<SpeechMetadata>(data)?),
+        "SpeechInterrupted" if mode is .FluxSpeak => .SpeechInterrupted(parse<SpeechInterrupted>(data)?),
+        "Warning" => .Warning(envelope.code.clone()),
+        "Welcome" if mode is .Agent => .Welcome,
+        "SettingsApplied" if mode is .Agent => .SettingsApplied,
+        "ConversationText" if mode is .Agent => .Conversation(parse<Conversation>(data)?),
+        "UserStartedSpeaking" if mode is .Agent => .UserStartedSpeaking,
+        "AgentStartedSpeaking" if mode is .Agent => .AgentStartedSpeaking,
+        "AgentAudioDone" if mode is .Agent => .AgentAudioDone,
+        _ => .Notice(envelope.kind.clone()),
+    }
+}
+
+// The next event, or `.None` once the stream is closed and drained. Blocks
+// until something arrives; a cancelled scope surfaces as `Error.Closed`.
+pub fn Receiver.next(rx: Receiver) -> Option<Event> needs { Bridge } fails { Error } {
+    let frame = Bridge.next(rx.id)?
+    match frame {
+        .Closed => .None,
+        .Bytes(pcm) => {
+            if pcm.is_empty() || pcm.len() % 2 != 0 { fail .Protocol }
+            .Some(.Audio(pcm))
+        },
+        .Text(data) => .Some(decode_event(rx.mode, data)?),
+    }
+}

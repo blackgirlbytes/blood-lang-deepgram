@@ -1,0 +1,27 @@
+namespace deepgram.examples.stt
+
+// Prerecorded transcription: reads one audio file, prints the transcript.
+// Usage: blood run deepgram.examples.stt -- path/to/audio.wav
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: stt <audio-file> [model]")
+            return 1
+        }
+        let format = match std.path.normalize(args[1]) {
+            f if f.ends_with(".wav") => deepgram.Format.Wav,
+            f if f.ends_with(".mp3") => deepgram.Format.Mp3,
+            f if f.ends_with(".flac") => deepgram.Format.Flac,
+            _ => deepgram.Format.Linear16,
+        }
+        let audio = std.sys.Fs.read(args[1])?
+        provide { std.sys.SystemProcess, deepgram.Node(deepgram.Node.from_env()?), std.tasks.PoolTasks } {
+            let client = deepgram.Client.new(.ApiKey(std.sys.Env.var("DEEPGRAM_API_KEY") ?? ""))?
+            let result = client.transcribe(audio, format, deepgram.ListenOptions {})?
+            let best = result.results.channels[0].alternatives[0]
+            std.sys.Stdio.write_out("${best.transcript}\n")?
+        }
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("stt: failed"); 1 } }
+}
