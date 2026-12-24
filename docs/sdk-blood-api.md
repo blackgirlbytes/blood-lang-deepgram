@@ -126,20 +126,19 @@ Stop local playback first, then `tx.control(.Interrupt(.Some(heard_ms)))`. The o
 
 ## Bridge line protocol (for fake bridges and QA)
 
-One JSON object per line, UTF-8, `\n`-terminated. Binary audio travels base64-encoded inside the JSON. The bridge never logs anything. The credential is handed over exactly once, as the first stdin line: `{"op":"init","api_key":"..."}`. There is no per-request authorization field. Requests arriving before init and any repeated init are rejected (`fatal`); the init line and the key are never logged. Init may arrive in the same chunk as the first request — line framing, not writes, is the protocol.
+One JSON object per line, UTF-8, `\n`-terminated. Binary audio travels base64-encoded inside the JSON. The bridge never logs anything. There is no init or credential-handshake op: every `open` line and every `http` line carries its own `authorization` field over stdin (`"Token <api-key>"` from `Auth.ApiKey`, or `"Bearer <token>"` from `Auth.AccessToken`), so different streams and REST calls may use different `Client` credentials. Credentials never appear in argv, environment variables, or logs.
 
 Blood → bridge (stdin):
 
 ```json
-{"op":"init","api_key":"..."}
-{"op":"open","stream":1,"url":"wss://api.deepgram.com/v2/listen?..."}
+{"op":"open","stream":1,"url":"wss://api.deepgram.com/v2/listen?...","authorization":"Token ..."}
 {"op":"text","stream":1,"data":"{\"type\":\"Flush\"}"}
 {"op":"bytes","stream":1,"data":"<base64>"}
 {"op":"interrupt","stream":1,"offset_ms":2340}
 {"op":"clear","stream":1}
 {"op":"close","stream":1}
 {"op":"abort","stream":1}
-{"op":"http","ref":"r1","method":"POST","url":"https://api.deepgram.com/v2/speak?...","content_type":"application/json","body_b64":"<base64>"}
+{"op":"http","ref":"r1","method":"POST","url":"https://api.deepgram.com/v2/speak?...","authorization":"Token ...","content_type":"application/json","body_b64":"<base64>"}
 {"op":"shutdown"}
 ```
 
