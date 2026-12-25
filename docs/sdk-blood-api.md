@@ -122,7 +122,7 @@ Notes: read and write are independent down to the bridge protocol, so a blocked 
 
 ### Interruption (Flux TTS)
 
-Stop local playback first, then `tx.control(.Interrupt(.Some(heard_ms)))`. The offset is a cumulative session-wide playback position in whole milliseconds, strictly increasing across interrupts on that stream; the SDK rejects non-advancing offsets (`Error.Invalid`). Omit it if unknown (`None`), and the server will not report a text split. Audio frames that arrive between the interrupt and `SpeechInterrupted` are dropped by the SDK, never surfaced. Do not send more text until `SpeechInterrupted` arrives.
+Stop local playback first, then `tx.control(.Interrupt(.Some(heard_ms)))`. The offset is a cumulative session-wide playback position in whole milliseconds, strictly increasing across interrupts on that stream; the SDK rejects non-advancing offsets (`Error.Invalid`). Omit it if unknown (`None`), and the server will not report a text split. Audio already queued in the SDK, and any that arrives before `SpeechInterrupted`, is dropped and never surfaced. Do not send more text until `SpeechInterrupted` arrives.
 
 ## Bridge line protocol (for fake bridges and QA)
 
@@ -165,8 +165,9 @@ Rules a bridge must follow:
 
 ## Provider notes kept by the SDK
 
-- Flux STT: 80 ms / 2560-byte mono s16le chunks recommended; no `channels` param; no v2 KeepAlive/Finalize; `CloseStream` yields remaining `Update`s but no `EndOfTurn` — send `ForceEndTurn` first when submitting mid-turn.
+- Flux STT: 80 ms / 2560-byte mono s16le chunks recommended; no `channels` param; no v2 KeepAlive/Finalize; `CloseStream` yields remaining `Update`s but no `EndOfTurn` — send `ForceEndTurn` first when submitting mid-turn. During silence it keeps sending `Update` events with an empty transcript: don't treat those as speech.
 - Aura WS: `Flush` limit 20/60 s; on `Clear`, discard audio until `Cleared`; stop local sources immediately.
+- Flux TTS: `Speak` only buffers text. Nothing is synthesized until `Flush`, so send `.Flush` at the end of every reply; without it the stream stays silent with no error.
 - Flux TTS: turn audio is complete at `SpeechMetadata`, not `Flushed`; voice context persists across turns, so keep reading one stream across replies.
 - Voice Agent: Settings are sent automatically after `Welcome`; audio only after `SettingsApplied`; KeepAlive every ~8 s idle is the caller's job; speculative tool calls need `defer_until_eot` (set by the caller in the agent config; not synthesized by the SDK).
 

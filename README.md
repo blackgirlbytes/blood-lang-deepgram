@@ -53,16 +53,31 @@ a `Copy` `Sender` (audio, control messages, `close`/`abort`) and a `Copy`
 block each other. Cancelling a reply must `abort()` its stream promptly.
 
 See `examples/` for complete programs: `stt` (file transcription), `tts`
-(synthesis), `interview` (concurrent feed + read), and `live` (an opt-in live
+(synthesis), `interview` (streams a recording in real time while reading turns), and `live` (an opt-in live
 smoke test gated on `DEEPGRAM_API_KEY`).
+
+Run one from this directory:
+
+```sh
+export DEEPGRAM_API_KEY=... DEEPGRAM_BRIDGE=$PWD/host/bridge.mjs
+blood run deepgram.examples.tts -- 'We planted a small garden.' out.pcm
+blood run deepgram.examples.interview.main -- out.pcm    # streams it back and prints the turn
+blood run deepgram.examples.stt -- recording.wav
+blood run deepgram.examples.live.main                    # every API once, the Voice Agent included
+```
+
+## Speaking a reply (Flux TTS)
+
+Send `tx.control(.Speak(text))`, then `tx.control(.Flush)`. `Speak` only
+buffers: without the `Flush`, Deepgram returns no audio and no error.
 
 ## Interruption (Flux TTS)
 
 Stop local playback first, then `tx.control(.Interrupt(.Some(heard_ms)))`.
 The offset is a cumulative session-wide playback position in whole
 milliseconds, strictly increasing across interrupts on that stream; the SDK
-rejects non-advancing offsets. Audio frames that arrive between the interrupt
-and the `SpeechInterrupted` report are dropped by the SDK. Send no more text
+rejects non-advancing offsets. Audio the SDK has already queued, and any that
+arrives before the `SpeechInterrupted` report, is dropped by the SDK. Send no more text
 until `SpeechInterrupted` arrives.
 
 ## Tests

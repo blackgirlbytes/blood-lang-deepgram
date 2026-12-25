@@ -1,34 +1,49 @@
 namespace deepgram.examples.interview
 
-// Full-duplex streaming transcription: feeds synthetic audio chunks in one
-// task while turn events are read concurrently, then prints each committed
-// turn. Demonstrates deepgram.Stream.split and the deepgram.Sender/deepgram.Receiver halves.
+// Full-duplex streaming transcription: feeds a recording in real time in one
+// task while turn events are read concurrently, then prints the first committed
+// turn. The file is raw mono s16le PCM at 24 kHz, which is
+// exactly what the tts example writes.
+// Usage: blood run deepgram.examples.interview.main -- path/to/speech.pcm
+// Demonstrates deepgram.Stream.split and the deepgram.Sender/deepgram.Receiver halves.
 pub fn main() -> u8 needs { std.sys.Host } {
     try {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: interview <speech.pcm>")
+            return 1
+        }
+        let speech = std.sys.Fs.read(args[0])?
         provide { std.sys.SystemProcess, deepgram.Node(deepgram.Node.from_env()?), std.tasks.PoolTasks } {
             let client = deepgram.Client.new(.ApiKey(std.sys.Env.var("DEEPGRAM_API_KEY") ?? ""))?
-            let stream = client.flux(deepgram.FluxOptions {})?
+            let stream = client.flux(deepgram.FluxOptions { sample_rate: 24000 })?
             let (tx, rx) = deepgram.Stream.split(move stream)
             scope {
                 let feeding = fork {
-                    // 100 ms of silence per chunk, until the reading side closes.
+                    // 80 ms per chunk: the recording, then the silence a real
+                    // microphone keeps sending, which is what ends the turn.
+                    let at: u64 = 0
                     loop {
                         if std.tasks.scope_cancelled() { break }
-                        tx.audio(silence(160)) catch { deepgram.Error.Closed { .. } => break, _ => break }
-                        std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled { .. } => break }
+                        let end: u64 = if at + 3840 < speech.len() { at + 3840 } else { speech.len() }
+                        let chunk: Vec<u8> = if at < speech.len() { speech[at..end].to_vec() } else { silence(1920) }
+                        at += 3840
+                        tx.audio(chunk) catch { deepgram.Error.Closed { .. } => break, _ => break }
+                        std.tasks.sleep(std.time.millis(80)) catch { std.tasks.Cancelled { .. } => break }
                     }
                 }
                 defer std.tasks.Task.join(move feeding)
-                let turns: u64 = 0
                 loop {
                     let .Some(event) = rx.next() catch { _ => break } else { break }
                     if event is deepgram.Event.Turn(info) && info.event == .EndOfTurn {
                         std.sys.Stdio.write_out("turn: ${info.transcript}\n")?
-                        turns += 1
-                        if turns >= 1 { break }
+                        break
                     }
                 }
+                // Close, then read to the end: the feeder stops once the
+                // server's close has been consumed.
                 tx.close() catch { _ => () }
+                loop { let .Some(_) = rx.next() catch { _ => break } else { break } }
             }
             tx.close() catch { _ => () }
         }

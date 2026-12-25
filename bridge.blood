@@ -182,6 +182,19 @@ priv fn pop_frame(mut slot: Slot) -> Option<Frame> {
     .Some(frame)
 }
 
+// Audio already queued when the caller interrupts or clears is stale too.
+// Text events stay: the caller still needs them, in order.
+priv fn drop_queued_audio(mut slot: Slot) {
+    let kept: Vec<Frame> = []
+    loop {
+        let .Some(frame) = pop_frame(mut slot) else { break }
+        if frame is .Bytes(_) { continue }
+        kept.push(move frame)
+    }
+    slot.frames = move kept
+    slot.head = 0
+}
+
 priv fn shift_out(mut c: Core, count: u64) {
     if count >= c.out.len() {
         c.out.clear()
@@ -366,6 +379,7 @@ priv fn core_interrupt(mut c: Core, id: u64, offset_ms: Option<u64>) fails { Err
         slot.last_ms = offset_ms
     }
     slot.flag = .Interrupting
+    drop_queued_audio(mut slot)
     c.slots.insert(id, slot)
     send_line(mut c, mut std.json.encode(InterruptOp { stream: id, offset_ms }))?
 }
@@ -375,6 +389,7 @@ priv fn core_clear(mut c: Core, id: u64) fails { Error } {
     ensure_alive(mut c)?
     let slot = take_slot(mut c, id)?
     slot.flag = .Clearing
+    drop_queued_audio(mut slot)
     c.slots.insert(id, slot)
     send_line(mut c, mut std.json.encode(StreamOp { op: "clear", stream: id }))?
 }
