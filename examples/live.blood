@@ -4,7 +4,7 @@ namespace deepgram.examples.live
 // Synthetic audio and fictional text only: one REST transcription, one REST
 // synthesis, one short streaming round-trip, and one short voice-agent
 // session using Deepgram's OpenAI think provider. Usage:
-//   blood run deepgram.examples.live
+//   blood run deepgram.examples.live.main
 pub fn main() -> u8 needs { std.sys.Host } {
     try {
         let key = std.sys.Env.var("DEEPGRAM_API_KEY") ?? ""

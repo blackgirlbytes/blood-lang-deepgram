@@ -148,6 +148,35 @@ test "interrupt drops in-flight audio and enforces advancing offsets" {
     }
 }
 
+// The pause lets the speech frames pile up, so one read queues audio before the
+// interrupt goes out. Queued audio is as stale as audio still on the wire.
+test "interrupt and clear also drop audio that was already queued" {
+    provide { std.sys.Host } {
+        let script = fake_bridge()?
+        provide { std.sys.SystemProcess, Node(move script), std.tasks.PoolTasks } {
+            let client = Client.new(.ApiKey("synthetic"))?
+            let s = client.flux_speak_stream(FluxSpeakOptions {})?
+            let (tx, rx) = Stream.split(move s)
+            tx.control(.Speak("one two three"))?
+            std.tasks.sleep(std.time.millis(300))?
+            let .Some(.SpeechStarted(_)) = rx.next()? else { fail Error.Protocol }
+            tx.control(.Interrupt(.Some(1000)))?
+            assert rx.next()? is .Some(.SpeechInterrupted(_))
+            tx.abort()?
+
+            let a = client.speak_stream(SpeakOptions {})?
+            let (atx, arx) = Stream.split(move a)
+            atx.control(.Speak("hi"))?
+            atx.control(.Speak("there"))?
+            std.tasks.sleep(std.time.millis(300))?
+            assert arx.next()? is .Some(.Audio(_))
+            atx.control(.Clear)?
+            assert arx.next()? is .Some(.Cleared)
+            atx.abort()?
+        }
+    }
+}
+
 test "clear discards audio until cleared arrives" {
     provide { std.sys.Host } {
         let script = fake_bridge()?

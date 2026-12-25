@@ -2,7 +2,7 @@
 # Checks the deepgram package outside the project workspace (whose lock is
 # currently blocked by another member). Usage: sdk/check.sh [verb args...]
 set -eu
-BLOOD="${BLOOD:-/Users/rizelscarlett/.local/share/in-retrospect-blood/bin/blood}"
+BLOOD="${BLOOD:-blood}"
 src="$(cd "$(dirname "$0")" && pwd)"
 work="${TMPDIR:-/tmp}/deepgram-sdk-check"
 rm -rf "$work"
