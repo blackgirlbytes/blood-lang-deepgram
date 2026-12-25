@@ -1,7 +1,5 @@
 namespace deepgram
 
-// ---- streaming STT options ----
-
 @derive(std.Json)
 pub struct FluxOptions {
     model: str = "flux-general-en",
@@ -23,8 +21,6 @@ priv fn flux_path(opts: FluxOptions) -> str fails { Error } {
     }
     path
 }
-
-// ---- voice agent options ----
 
 @derive(std.Json)
 pub struct AgentOptions {
@@ -83,8 +79,6 @@ priv fn settings(opts: AgentOptions) -> str fails { Error } {
         },
     })
 }
-
-// ---- streams ----
 
 @derive(Copy, Eq, Show)
 pub enum Mode { Listen, Flux, Speak, FluxSpeak, Agent }
@@ -218,8 +212,6 @@ pub fn Sender.close(tx: Sender) needs { Bridge } fails { Error } {
 pub fn Sender.abort(tx: Sender) needs { Bridge } fails { Error } {
     Bridge.abort(tx.id)?
 }
-
-// ---- events ----
 
 @derive(std.Json)
 pub struct Recognition { channel: Channel, is_final: bool, speech_final: bool = false }

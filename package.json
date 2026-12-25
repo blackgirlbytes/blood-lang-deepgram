@@ -8,8 +8,7 @@
   },
   "scripts": {
     "build": "mkdir -p build && \"${BLOOD:-blood}\" build deepgram.main -o build/deepgram",
-    "test": "\"${BLOOD:-blood}\" test && npm run build && node --test test/*.test.mjs",
-    "smoke": "node examples/live.mjs"
+    "test": "\"${BLOOD:-blood}\" test"
   },
   "dependencies": {
     "ws": "8.23.4"

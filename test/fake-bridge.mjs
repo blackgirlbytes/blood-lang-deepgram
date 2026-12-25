@@ -1,6 +1,3 @@
-// Fake Deepgram bridge for the SDK's automated tests: same line protocol and
-// host rules as host/bridge.mjs, but canned Deepgram behavior instead of
-// sockets. No network, synthetic data only.
 import process from 'node:process';
 
 const ALLOWED_HOSTS = new Set(['api.deepgram.com', 'agent.deepgram.com']);
@@ -24,12 +21,10 @@ function checkHost(url, schemes) {
     u = new URL(url);
   } catch {
     process.exit(1);
-    return null;
   }
   if (!schemes.includes(u.protocol) || !ALLOWED_HOSTS.has(u.hostname)) {
     emit({ kind: 'fatal', code: 'bad_host', message: '' });
     process.exit(1);
-    return null;
   }
   return u;
 }
@@ -67,8 +62,8 @@ function handleText(id, entry, text) {
       }
       break;
     case 'Flush':
+      textFrame(id, { type: 'Flushed' });
       if (entry.kind === 'tts2') {
-        textFrame(id, { type: 'Flushed' });
         textFrame(id, {
           type: 'SpeechMetadata',
           speech_id: 'dg_sp_deadbeef01',
@@ -76,12 +71,9 @@ function handleText(id, entry, text) {
           input_character_count: 13,
           billable_character_count: 13,
         });
-      } else {
-        textFrame(id, { type: 'Flushed' });
       }
       break;
     case 'Clear':
-      // Stale audio that must be dropped by the SDK until Cleared arrives.
       bytesFrame(id, [7, 7]);
       textFrame(id, { type: 'Cleared' });
       break;
@@ -98,8 +90,6 @@ function handleText(id, entry, text) {
       emit({ stream: id, kind: 'closed' });
       streams.delete(id);
       break;
-    default:
-      break;
   }
 }
 
@@ -107,7 +97,6 @@ function handle(msg) {
   switch (msg.op) {
     case 'open': {
       const u = checkHost(msg.url, ['wss:']);
-      if (!u) return;
       const entry = { kind: classify(u.pathname), bytes: 0, spoke: false, settings: msg.settings ?? '' };
       streams.set(msg.stream, entry);
       if (entry.kind === 'stt2') {
@@ -115,8 +104,6 @@ function handle(msg) {
       }
       if (entry.kind === 'agent') {
         textFrame(msg.stream, { type: 'Welcome', request_id: 'fake' });
-        // The real bridge forwards the open-time settings right after the
-        // server's first message; mirror that here.
         if (entry.settings) handleText(msg.stream, entry, entry.settings);
       }
       break;
@@ -150,7 +137,6 @@ function handle(msg) {
       break;
     }
     case 'interrupt': {
-      // Stale in-flight audio first, then the reconciliation report.
       bytesFrame(msg.stream, [4, 4]);
       const hadOffset = typeof msg.offset_ms === 'number';
       const report = {
@@ -184,7 +170,6 @@ function handle(msg) {
       break;
     case 'http': {
       const u = checkHost(msg.url, ['https:']);
-      if (!u) return;
       const forced = /[?&]status=(\d+)/.exec(u.search);
       if (forced) {
         emit({ ref: msg.ref, kind: 'reply', status: Number(forced[1]), body_b64: '' });

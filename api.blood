@@ -29,8 +29,6 @@ pub fn Client.new(auth: Auth) -> Client fails { Error } {
     Client { header: "$scheme $key" }
 }
 
-// Every REST call goes through the Bridge service; the bridge performs the
-// actual HTTPS request with certificate verification on.
 priv const REST_BASE: str = "https://api.deepgram.com"
 
 priv fn request(client: Client, method: str, path: str, content_type: str, move body: Vec<u8>, timeout_ms: u64) -> Vec<u8> needs { Bridge } fails { Error } {

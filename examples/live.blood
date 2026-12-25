@@ -15,16 +15,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
         provide { std.sys.SystemProcess, deepgram.Node(deepgram.Node.from_env()?), std.tasks.PoolTasks } {
             let client = deepgram.Client.new(.ApiKey(key))?
 
-            // 1) Prerecorded transcription of a synthetic 100 Hz square tone.
-            let tone = square_tone(16000, 160)
+            let tone = square_tone_100hz(16000, 160)
             let result = client.transcribe(tone, .Linear16, deepgram.ListenOptions {})?
             std.sys.Stdio.write_out("rest transcribe ok: request_id=${result.metadata.request_id} transcript='${result.results.channels[0].alternatives[0].transcript}'\n")?
 
-            // 2) Synthesis of fictional text.
             let spoken = client.flux_speak("This is a fictional sentence for the smoke test.", deepgram.FluxSpeakOptions {})?
             std.sys.Stdio.write_out("rest flux_speak ok: ${spoken.pcm.len()} bytes at ${spoken.sample_rate} Hz\n")?
 
-            // 3) One streaming STT round-trip on the websocket API.
             let flux_note = try {
                 let stream = client.flux(deepgram.FluxOptions {})?
                 let (tx, rx) = deepgram.Stream.split(move stream)
@@ -35,7 +32,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
             } catch { e => "flux stream: $e" }
             std.sys.Stdio.write_out("$flux_note\n")?
 
-            // 4) One short voice-agent session (OpenAI think provider).
             let agent_ok = with_timeout(std.time.millis(30000)) {
                 let s = client.agent(deepgram.AgentOptions { prompt: "You are a smoke-test assistant. Answer with one short fictional sentence." })?
                 let (atx, arx) = deepgram.Stream.split(move s)
@@ -60,12 +56,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
     } catch { _ => { std.sys.Stdio.eprintln("live: failed (see the last phase printed above)"); 1 } }
 }
 
-// One `ms` of synthetic 100 Hz square wave, mono s16le at `rate`.
-fn square_tone(rate: u32, ms: u32) -> Vec<u8> {
+fn square_tone_100hz(rate: u32, ms: u32) -> Vec<u8> {
     let out: Vec<u8> = []
     let samples: u64 = (rate.to_u64() * ms.to_u64()) / 1000
+    let half_period: u64 = rate.to_u64() / 200
     for i in 0..samples {
-        let wave = if (i / 80) % 2 == 0 { 8000i16 } else { -8000i16 }
+        let wave = if (i / half_period) % 2 == 0 { 8000i16 } else { -8000i16 }
         let v = wave.to_i64() & 0xffff
         out.push((v & 0xff).to_u8())
         out.push(((v >> 8) & 0xff).to_u8())
@@ -73,7 +69,6 @@ fn square_tone(rate: u32, ms: u32) -> Vec<u8> {
     out
 }
 
-// `samples` zero s16le samples as raw bytes.
 fn silence(samples: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     for _ in 0..samples * 2 { out.push(0) }

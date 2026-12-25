@@ -1,26 +1,13 @@
 namespace deepgram
 
-// Core bridge behavior against the real Node layer and the canned
-// test/fake-bridge.mjs (no network, synthetic data only).
-//
-// The fake bridge runs from two known layouts: the SDK checkout (cwd is this
-// package) and a workspace run (cwd is the workspace root with this package
-// as its `sdk` member). fake_bridge() below selects the fixture for exactly
-// those two layouts — no search: DEEPGRAM_TEST_BRIDGE overrides with an
-// explicit script path used as given, otherwise the first existing of the
-// two candidates wins, and when neither exists the tests fail closed with
-// deepgram.Error .Invalid instead of spawning anything else.
-
-// A candidate counts only when its presence is confirmed; an IO error means
-// the layout cannot be verified, so the candidate is skipped (fail closed).
-priv fn present(path: str) -> bool needs { std.sys.Fs } {
+priv fn confirmed_present(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn fake_bridge() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
     if std.sys.Env.var("DEEPGRAM_TEST_BRIDGE") is .Some(path) { return path.clone() }
-    if present("test/fake-bridge.mjs") { return "test/fake-bridge.mjs" }
-    if present("sdk/test/fake-bridge.mjs") { return "sdk/test/fake-bridge.mjs" }
+    if confirmed_present("test/fake-bridge.mjs") { return "test/fake-bridge.mjs" }
+    if confirmed_present("sdk/test/fake-bridge.mjs") { return "sdk/test/fake-bridge.mjs" }
     fail .Invalid
 }
 
@@ -31,19 +18,6 @@ test "reader and sender progress concurrently on the same stream" {
             let client = Client.new(.ApiKey("synthetic"))?
             let s = client.flux(FluxOptions {})?
             let (tx, rx) = Stream.split(move s)
-            // The fake bridge answers open with Connected and holds the
-            // EndOfTurn turn until the third audio chunk. The reader flags
-            // the parent right after consuming Connected — the flag
-            // precedes the turn read, so it establishes that the first
-            // reply arrived, not that the second read is already blocked.
-            // The parent waits on that event itself, then sends while the
-            // reader runs: the turn frame cannot exist until those sends,
-            // so reader and sender must make progress concurrently —
-            // sends stalled behind reads would exhaust the 20 s budget
-            // and fail the task. Nothing passes silently: the sends must
-            // succeed, the reader must report the verified reply, and any
-            // unexpected failure or the budget expiring turns the task's
-            // `false` into a failed assertion.
             scope {
                 let ready = std.sync.WaitFlag.new()
                 let reading = fork {
@@ -132,7 +106,6 @@ test "interrupt drops in-flight audio and enforces advancing offsets" {
             tx.control(.Speak("one two three"))?
             let .Some(.SpeechStarted(_)) = rx.next()? else { fail Error.Protocol }
             tx.control(.Interrupt(.Some(1000)))?
-            // The stale audio frame the fake emits before the report is dropped.
             let .Some(.SpeechInterrupted(report)) = rx.next()? else { fail Error.Protocol }
             assert report.audio_played_ms == 1000
             let .Some(spoken) = report.text_spoken else { fail Error.Protocol }
@@ -148,8 +121,10 @@ test "interrupt drops in-flight audio and enforces advancing offsets" {
     }
 }
 
-// The pause lets the speech frames pile up, so one read queues audio before the
-// interrupt goes out. Queued audio is as stale as audio still on the wire.
+priv fn let_frames_queue_up() needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.millis(300))?
+}
+
 test "interrupt and clear also drop audio that was already queued" {
     provide { std.sys.Host } {
         let script = fake_bridge()?
@@ -158,7 +133,7 @@ test "interrupt and clear also drop audio that was already queued" {
             let s = client.flux_speak_stream(FluxSpeakOptions {})?
             let (tx, rx) = Stream.split(move s)
             tx.control(.Speak("one two three"))?
-            std.tasks.sleep(std.time.millis(300))?
+            let_frames_queue_up()?
             let .Some(.SpeechStarted(_)) = rx.next()? else { fail Error.Protocol }
             tx.control(.Interrupt(.Some(1000)))?
             assert rx.next()? is .Some(.SpeechInterrupted(_))
@@ -168,7 +143,7 @@ test "interrupt and clear also drop audio that was already queued" {
             let (atx, arx) = Stream.split(move a)
             atx.control(.Speak("hi"))?
             atx.control(.Speak("there"))?
-            std.tasks.sleep(std.time.millis(300))?
+            let_frames_queue_up()?
             assert arx.next()? is .Some(.Audio(_))
             atx.control(.Clear)?
             assert arx.next()? is .Some(.Cleared)
@@ -188,7 +163,6 @@ test "clear discards audio until cleared arrives" {
             let .Some(.Audio(pcm)) = rx.next()? else { fail Error.Protocol }
             assert pcm == [9, 9]
             tx.control(.Clear)?
-            // The fake emits a stale bytes frame before Cleared; it must be dropped.
             let .Some(.Cleared) = rx.next()? else { fail Error.Protocol }
             tx.control(.Flush)?
             let .Some(.Flushed) = rx.next()? else { fail Error.Protocol }
@@ -240,19 +214,12 @@ test "http requests round-trip through the bridge process" {
             }
             let reply = Bridge.request(move job)?
             assert reply.status == 401
-            // The Blood-side host allowlist refuses other hosts before the
-            // bridge is ever asked.
             let bad = try { let _ = Bridge.open("wss://evil.example.com/v1/listen", "Token synthetic", "")?; false } catch { Error.Invalid { .. } => true, _ => false }
             assert bad
         }
     }
 }
 
-// Negative control: with no fixture at the given path the bridge child dies
-// immediately, and the stream must fail loudly with .Transport. The open
-// write may still land in the pipe before the child exits, so both shapes
-// are accepted — but a blind write is never mistaken for progress: either
-// the open is refused, or the first read and every later write are.
 test "absent bridge fixture fails closed" {
     provide { std.sys.SystemProcess, Node("test/no-such-fixture.mjs"), std.tasks.PoolTasks } {
         let client = Client.new(.ApiKey("synthetic"))?
