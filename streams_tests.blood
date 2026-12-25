@@ -1,8 +1,5 @@
 namespace deepgram
 
-// Streaming surface against the scripted `Scripted` bridge fixture: connect
-// URLs, per-mode control gating, close sequencing and event decoding.
-
 test "listen opens v1 with the interim_results flag" {
     let script = Script {
         expect_open: "wss://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&mip_opt_out=true&encoding=linear16&channels=1&sample_rate=16000&interim_results=true",

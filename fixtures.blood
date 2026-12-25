@@ -1,8 +1,5 @@
 namespace deepgram
 
-// Canned transport for the sibling test files: one REST reply, a FIFO of
-// inbound frames, and expectations asserted as each op arrives. No process,
-// no network, synthetic data only.
 pub struct Script {
     pub reply_status: u16 = 200,
     pub reply_text: str = "",

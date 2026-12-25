@@ -33,8 +33,6 @@ pub shareable service Bridge {
     fn next(id: u64) -> Frame fails { Error }
 }
 
-// ---- outgoing wire ops ----
-
 @derive(std.Json)
 priv struct OpenOp {
     op: str = "open",
@@ -77,17 +75,12 @@ priv struct HttpOp {
 }
 
 @derive(std.Json)
-priv struct ShutdownOp { op: str = "shutdown" }
-
-// ---- inbound wire frames ----
-
-@derive(std.Json)
 priv struct Inbound {
     stream: Option<u64> = .None,
     @std.Json(rename: "ref") tag: str = "",
     kind: str = "",
     data: str = "",
-    @std.Json(rename: "body_b64") body_b64: str = "",
+    body_b64: str = "",
     status: Option<u16> = .None,
     code: str = "",
     message: str = "",
@@ -100,8 +93,6 @@ priv struct ErrorFrame {
     message: str = "",
 }
 
-// ---- bridge process state ----
-
 @derive(Copy, Eq, Show)
 priv enum SlotFlag { Open, Clearing, Interrupting, Closed }
 
@@ -109,10 +100,13 @@ priv struct Slot {
     frames: Vec<Frame>,
     head: u64,
     flag: SlotFlag,
-    speech: str,
     last_ms: Option<u64>,
     closing: bool,
 }
+
+priv const POLL_WINDOW_NS: u64 = 15000000
+priv const SHUTDOWN_GRACE_NS: u64 = 300000000
+priv const COMPACT_AFTER_FRAMES: u64 = 4096
 
 priv struct Core {
     child: std.sys.IoChild,
@@ -125,7 +119,6 @@ priv struct Core {
     fatal: Option<str>,
 }
 
-// Blood-side defense in depth: the bridge enforces the same rule.
 priv fn check_url(url: str) fails { Error } {
     let allowed = url.starts_with("https://api.deepgram.com/")
         || url.starts_with("wss://api.deepgram.com/")
@@ -164,8 +157,6 @@ priv fn take_slot(mut c: Core, id: u64) -> Slot fails { Error } {
     slot
 }
 
-// Pops the oldest queued frame, replacing it with a tombstone the next
-// compaction pass drops. Keeps the Vec a stable FIFO without O(n) shifts.
 priv fn pop_frame(mut slot: Slot) -> Option<Frame> {
     if slot.head >= slot.frames.len() { return .None }
     let frame = slot.frames.replace(slot.head, Frame.Closed) catch { NotFound { .. } => Frame.Closed }
@@ -173,17 +164,13 @@ priv fn pop_frame(mut slot: Slot) -> Option<Frame> {
     if slot.head == slot.frames.len() {
         slot.frames.clear()
         slot.head = 0
-    } else {
-        if slot.head > 4096 {
-            slot.frames = slot.frames.slice(slot.head, slot.frames.len())
-            slot.head = 0
-        }
+    } else if slot.head > COMPACT_AFTER_FRAMES {
+        slot.frames = slot.frames.slice(slot.head, slot.frames.len())
+        slot.head = 0
     }
     .Some(frame)
 }
 
-// Audio already queued when the caller interrupts or clears is stale too.
-// Text events stay: the caller still needs them, in order.
 priv fn drop_queued_audio(mut slot: Slot) {
     let kept: Vec<Frame> = []
     loop {
@@ -211,28 +198,19 @@ priv fn shift_out(mut c: Core, count: u64) {
     c.out.push_bytes(rest)
 }
 
-// Applies the per-stream side effects the core is responsible for: the
-// audio-drop windows around Aura Clear and Flux Interrupt. The bridge itself
-// forwards agent Settings after Welcome.
-priv fn route_text(mut c: Core, id: u64, move slot: Slot, data: str) {
+priv fn ends_audio_drop(data: str) -> bool {
     let raw = std.bytes.of_str(data)
     let cur = std.json.Cursor.new(raw)
     let ftype = cur.opt_str("type") catch { std.json.Bad { .. } => .None } ?? ""
-    if ftype == "Cleared" { slot.flag = .Open }
-    if ftype == "SpeechInterrupted" {
-        slot.flag = .Open
-        slot.speech = ""
-    }
-    if ftype == "SpeechStarted" {
-        slot.flag = .Open
-        slot.speech = cur.opt_str("speech_id") catch { std.json.Bad { .. } => .None } ?? ""
-    }
     if ftype == "Warning" {
         let code = cur.opt_str("code") catch { std.json.Bad { .. } => .None } ?? ""
-        if code == "NO_AUDIO_GENERATED" || code == "INVALID_INTERRUPT_OFFSET" || code == "INTERRUPT_IN_PROGRESS" {
-            slot.flag = .Open
-        }
+        return code == "NO_AUDIO_GENERATED" || code == "INVALID_INTERRUPT_OFFSET" || code == "INTERRUPT_IN_PROGRESS"
     }
+    ftype == "Cleared" || ftype == "SpeechInterrupted" || ftype == "SpeechStarted"
+}
+
+priv fn route_text(mut c: Core, id: u64, move slot: Slot, data: str) {
+    if ends_audio_drop(data) { slot.flag = .Open }
     slot.frames.push(Frame.Text(data.clone()))
     c.slots.insert(id, move slot)
 }
@@ -283,7 +261,6 @@ priv fn route_line(mut c: Core, line: str) fails { Error } {
     fail .Protocol
 }
 
-// Splits complete newline-terminated lines out of the read buffer.
 priv fn drain_lines(mut c: Core) fails { Error } {
     loop {
         let newline: Option<u64> = .None
@@ -314,18 +291,13 @@ priv fn drain_lines(mut c: Core) fails { Error } {
     }
 }
 
-// One read of at most ~15 ms. The lock is held only inside this window, so
-// writers wait at most one window; `next` sleeps 1 ms unlocked between polls
-// so a blocked writer always gets the lock.
 priv fn poll_once(mut c: Core) fails { Error } {
     let timed_out = false
-    let got = c.child.read_stdout_within(mut c.out, 15000000u64) catch {
+    let got = c.child.read_stdout_within(mut c.out, POLL_WINDOW_NS) catch {
         std.sys.IoError { kind: .TimedOut, .. } => { timed_out = true; 0u64 },
         std.sys.IoError { .. } => fail .Transport,
     }
     if got == 0 && !timed_out {
-        // A zero read is "nothing arrived", not EOF; only a child that has
-        // exited and stopped producing output is dead.
         let exited = c.child.try_wait() catch { std.sys.IoError { .. } => .None }
         if exited is .Some(_) { c.dead = true }
     }
@@ -348,7 +320,6 @@ priv fn core_open(mut c: Core, url: str, authorization: str, settings: str) -> u
         frames: [],
         head: 0,
         flag: .Open,
-        speech: "",
         last_ms: .None,
         closing: false,
     })
@@ -405,7 +376,6 @@ priv fn core_close(mut c: Core, id: u64) fails { Error } {
     send_line(mut c, mut std.json.encode(StreamOp { op: "close", stream: id }))?
 }
 
-// Immediate teardown: drops everything still queued and marks the slot closed.
 priv fn core_abort(mut c: Core, id: u64) fails { Error } {
     let flag = flag_of(c, id)?
     if flag is .Closed { return }
@@ -463,19 +433,15 @@ priv fn start_node(script: str) -> std.sys.IoChild needs { std.sys.Process } fai
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => fail .Transport }
 }
 
-// stdin EOF is the shutdown signal; after a short grace period the child is
-// killed regardless, so teardown never hangs on a wedged bridge.
 priv fn stop_node(move host: std.sync.Mutex<Core>) needs { std.sys.Process } {
     let core = std.sync.Mutex.into_inner(move host)
     core.child.close_stdin()
-    let exited: Option<std.sys.Exit> = core.child.wait_within(300000000u64) catch { std.sys.IoError { .. } => .None }
-    let _ = exited
+    let _: Option<std.sys.Exit> = core.child.wait_within(SHUTDOWN_GRACE_NS) catch { std.sys.IoError { .. } => .None }
     core.child.abort()
 }
 
-// Layer steps must stay flat (no nested calls) and layer state must be
-// shareable, so the child process is spawned and wrapped in its Mutex inside
-// one named helper.
+// Layer steps must stay flat (no nested calls), so the child process is spawned
+// and wrapped in its Mutex inside one named helper.
 priv fn node_host(move script: str) -> std.sync.Mutex<Core> needs { std.sys.Process } fails { Error } {
     let child: std.sys.IoChild = start_node(script)?
     std.sync.Mutex.new(Core {
@@ -490,13 +456,6 @@ priv fn node_host(move script: str) -> std.sync.Mutex<Core> needs { std.sys.Proc
     })
 }
 
-
-// Mutex.with closures cannot run failing calls directly: the closure returns
-// a `try` Result, and this helper turns it back into a failure at the op.
-priv fn unwrap<T>(move r: Result<T, Error>) -> T fails { Error } {
-    match r { .Ok(v) => v, .Err(e) => fail e }
-}
-
 // The real transport: one `node` bridge process multiplexing every stream and
 // REST call this program makes.
 pub layer Node(move script: str): Bridge needs { std.sys.Process, std.tasks.Tasks } fails { Error } {
@@ -505,10 +464,10 @@ pub layer Node(move script: str): Bridge needs { std.sys.Process, std.tasks.Task
 
     fn request(move job: Job) -> Reply fails { Error } {
         let limit = job.timeout_ms / 16 + 1
-        let tag = unwrap(host.with { mut c => try { core_request_send(mut c, move job)? } })?
+        let tag = host.with { mut c => core_request_send(mut c, move job)? }
         let ticks: u64 = 0
         loop {
-            let outcome = unwrap(host.with { mut c => try { core_request_poll(mut c, tag)? } })?
+            let outcome = host.with { mut c => core_request_poll(mut c, tag)? }
             if outcome is .Some(reply) { return reply }
             ticks += 1
             if ticks > limit { fail .Timeout }
@@ -517,36 +476,36 @@ pub layer Node(move script: str): Bridge needs { std.sys.Process, std.tasks.Task
     }
 
     fn open(url: str, authorization: str, settings: str) -> u64 fails { Error } {
-        unwrap(host.with { mut c => try { core_open(mut c, url, authorization, settings)? } })?
+        host.with { mut c => core_open(mut c, url, authorization, settings)? }
     }
 
     fn text(id: u64, move data: str) fails { Error } {
-        unwrap(host.with { mut c => try { core_text(mut c, id, move data)? } })?
+        host.with { mut c => core_text(mut c, id, move data)? }
     }
 
     fn bytes(id: u64, data: [u8]) fails { Error } {
-        unwrap(host.with { mut c => try { core_bytes(mut c, id, data)? } })?
+        host.with { mut c => core_bytes(mut c, id, data)? }
     }
 
     fn interrupt(id: u64, offset_ms: Option<u64>) fails { Error } {
-        unwrap(host.with { mut c => try { core_interrupt(mut c, id, offset_ms)? } })?
+        host.with { mut c => core_interrupt(mut c, id, offset_ms)? }
     }
 
     fn clear(id: u64) fails { Error } {
-        unwrap(host.with { mut c => try { core_clear(mut c, id)? } })?
+        host.with { mut c => core_clear(mut c, id)? }
     }
 
     fn close(id: u64) fails { Error } {
-        unwrap(host.with { mut c => try { core_close(mut c, id)? } })?
+        host.with { mut c => core_close(mut c, id)? }
     }
 
     fn abort(id: u64) fails { Error } {
-        unwrap(host.with { mut c => try { core_abort(mut c, id)? } })?
+        host.with { mut c => core_abort(mut c, id)? }
     }
 
     fn next(id: u64) -> Frame fails { Error } {
         loop {
-            let outcome = unwrap(host.with { mut c => try { core_next_step(mut c, id)? } })?
+            let outcome = host.with { mut c => core_next_step(mut c, id)? }
             if outcome is .Some(frame) { return frame }
             std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => fail .Closed }
         }

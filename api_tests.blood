@@ -1,8 +1,5 @@
 namespace deepgram
 
-// REST surface against the scripted `Scripted` bridge fixture: URL
-// construction, request shape, reply parsing and status mapping.
-
 test "transcribe builds the prerecorded URL and parses the transcript" {
     let script = Script {
         reply_text: r#"{"metadata":{"request_id":"t1","duration":1.5},"results":{"channels":[{"alternatives":[{"transcript":"hello","confidence":0.99}]}]}}"#,
